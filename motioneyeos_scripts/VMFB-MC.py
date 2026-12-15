@@ -7,18 +7,24 @@ import os 			# needed to execute system commands to start/stop motioneye server
 import smtplib			# for sending event alert emails
 import RPi.GPIO as GPIO		# for GPIO access
 
+
 # Configuration variables
 SENSOR_IR_TIMEOUT=30		# seconds the sensors stay on after last PIR trigger
-MOTOR_TIMEOUT=10		# soconds dispenser motor stays on before it times out
+MOTOR_TIMEOUT=10		# seconds dispenser motor stays on before it times out
 TIMED_DISPENSE_PERIOD=3600	# seconds between timed dispense when it is enabled
-TIMED_DISPENSE_START_TIME=600	# time of day timed dispense will start when enabled
+TIMED_DISPENSE_START_TIME=700	# time of day timed dispense will start when enabled
 				# (HHMM format, don't use leading zeros)
-TIMED_DISPENSE_END_TIME=1800	# time of day timed dispense will stop when enabled
+TIMED_DISPENSE_END_TIME=1700	# time of day timed dispense will stop when enabled
 				# (HHMM format, don't use leading zeros)
 PBKA_ON_PERIOD=1		# seconds the PBKA will sink current to keep a powerbank on
 PBKA_OFF_PERIOD=10		# seconds between PBKA current sinks
-DEFAULT_TOGGLE_TIMED_DISPENSE=1 # set to 1 to enable timer on startup
+DEFAULT_TOGGLE_TIMED_DISPENSE=0 # set to 1 to enable timer on startup
 DEFAULT_TOGGLE_PBKA=0      	# set to 1 to enable PBKA on startup
+CAMERA_RECORD_FROM_TIME=600	# time of day the camera starts recording when the PIR is triggered
+                                # (HHMM format, don't use leading zeros)
+CAMERA_RECORD_UNTIL_TIME=2200   # time of day the camera starts recording when the PIR is triggered
+                                # (HHMM format, don't use leading zeros)
+
 
 # Email alert variables
 SMTP_SERVER="<SMTP server address>"	# SMTP server URL
@@ -71,9 +77,13 @@ def log_event(event_type=None,event=None,pin=None):
 def pir_event(pin=None):
     '''Turns the sensor IR LEDs on'''
     #print("Start pir_event()")
-    log_event("PIR",1,pin)
-    # Turn on the sensors if not in calibration mode
-    sensor_ir_on(pin)
+    # The interrupts for Rpi.GPIO can trigger on high>low if the signal is held high for more than
+    # a few hundred milliseconds, so checking here to make sure the PIR is high before logging the
+    # event and enabling sensors to avoid false triggers
+    if GPIO.input(PIR) == 1:
+        log_event("PIR",1,pin)
+        # Turn on the sensors if not in calibration mode
+        sensor_ir_on(pin)
     #print("End pir_event()")
 
 # When sensors are on, checks the empty sensor and updates the MT_SIG pin state
@@ -111,7 +121,7 @@ def sensor_ir_on(pin=None):
     sensor_timer = threading.Timer(SENSOR_IR_TIMEOUT, sensor_ir_off)
     sensor_timer.start()
     # Add event detect for DEP and DIS, especially when using a comparator you need a bouncetime
-    # around 1000ms
+    # around 500ms
     # Removing events first since adding them when already added (manual dispense when sensors
     # are already on) raises an exception and halts execution of the thread
     GPIO.remove_event_detect(DEP)
@@ -120,9 +130,9 @@ def sensor_ir_on(pin=None):
     # It triggers as soon as an object is seen, and will not
     # trigger again until the pin goes low, then high again
     # adding a 1000ms debounce because LM393 comparators are jittery
-    # for LM358 op-amps, a 100ms debounce should be sufficient
-    GPIO.add_event_detect(DEP, GPIO.RISING, deposit_event, 100)
-    GPIO.add_event_detect(DIS, GPIO.RISING, dispense_event, 100)
+    # for LM358 op-amps, a 500ms debounce should be sufficient
+    GPIO.add_event_detect(DEP, GPIO.RISING, callback=deposit_event, bouncetime=500)
+    GPIO.add_event_detect(DIS, GPIO.RISING, callback=dispense_event, bouncetime=500)
     update_mt(pin)
     # if the trigger came from the PIR, enable camera, enable motion detection in motioneye
     # and log the event
@@ -131,8 +141,15 @@ def sensor_ir_on(pin=None):
         # enable_camera(pin)
         # enable motion detection
         # urllib2.urlopen("http://localhost:7999/1/detection/start").read()
-        os.system('curl http://localhost:7999/1/detection/start')
-        log_event("MOD","START",pin)
+        # os.system('curl http://localhost:7999/1/detection/start')
+        # log_event("MOD","START",pin)
+	now_time=int(datetime.now().strftime("%H%M"))
+	# if it's during the camera recording time window, start recording
+	if (now_time >= CAMERA_RECORD_FROM_TIME) & (now_time <= CAMERA_RECORD_UNTIL_TIME):
+	    os.system('curl http://localhost:7999/1/action/eventstart')
+            log_event("REC","START",pin)
+	else:
+	    log_event("REC","SUSPENDED",pin)
     #print("End sensor_ir_on()")
 
 # Updates empty sensor status, turns off sensor LEDs, stops sensor timeout timer,
@@ -157,14 +174,22 @@ def sensor_ir_off(pin="TO"):
         GPIO.remove_event_detect(DEP)
         GPIO.remove_event_detect(DIS)
 	# Make sure the motor is off since the sensors are off
-        motor_off(pin)
+	if GPIO.ouput(MTR) == 1:
+            motor_off(pin)
         # end any recording disable motion detection in motioneye and log the response
         # urllib2.urlopen("http://localhost:7999/1/detection/pause").read()
-        os.system('curl http://localhost:7999/1/detection/pause')
-        log_event("MOD","PAUSE",pin)
+        # os.system('curl http://localhost:7999/1/detection/pause')
+        # log_event("MOD","PAUSE",pin)
         # urllib2.urlopen("http://localhost:7999/1/action/eventend").read()
+        now_time=int(datetime.now().strftime("%H%M"))
+	# Stop any ongoing recording. Optional IF to only do this during the recording window.
+	# Be sure to indent the curl and log calls for the IF
+        #if (now_time >= CAMERA_RECORD_FROM_TIME) & (now_time <= CAMERA_RECORD_UNTIL_TIME):
         os.system('curl http://localhost:7999/1/action/eventend')
         log_event("REC","STOP",pin)
+	# Reset deposit flag - comment out for Motioneyeos so the file command can do it
+	# os.system('echo "0" > /data/etc/dep_flag.txt')
+	log_event("DEP_FLAG","RESET",pin)
         # disable the camera to save power while sensors are off
         # disable_camera(pin)
     #print("End sensor_ir_off()")
@@ -181,7 +206,8 @@ def deposit_event(pin=None):
         # when a deposit is sensed, log it and don't turn on the motor
         log_event("DEP","DISJAM",pin)
     # Set deposit flag
-    os.system('echo "1" > /etc/motioneye/dep_flag.txt')
+    os.system('echo "1" > /data/etc/dep_flag.txt')
+    log_event("DEP_FLAG","SET",pin)
     # Send email alert
     #threading.Thread(target=send_email_alert,args=["DEP"]).start()
     #print("End deposit_event()")
@@ -433,11 +459,11 @@ GPIO.output(SIR,0)
 
 # Set up GPIO interrupts - adding a bouncetime of 100ms to all interrupts
 # Moved adding DEP and DIS interrupts to sensor_ir_on and remove them in sensor_ir_off
-GPIO.add_event_detect(PIR, GPIO.RISING, pir_event, 100)	# PIR trigger
-GPIO.add_event_detect(MAN, GPIO.RISING, manual_dispense, 100)	# manual dispense
-GPIO.add_event_detect(TMR, GPIO.BOTH, toggle_timed_dispense, 100)	# timer toggle
-GPIO.add_event_detect(PBKA, GPIO.BOTH, toggle_pbka, 100)	# PBKA toggle
-GPIO.add_event_detect(CAL, GPIO.BOTH, toggle_calibration_mode, 100)	# calibration mode toggle
+GPIO.add_event_detect(PIR, GPIO.RISING, callback=pir_event, bouncetime=3000)	# PIR trigger
+GPIO.add_event_detect(MAN, GPIO.RISING, callback=manual_dispense, bouncetime=100)	# manual dispense
+GPIO.add_event_detect(TMR, GPIO.BOTH, callback=toggle_timed_dispense, bouncetime=100)	# timer toggle
+GPIO.add_event_detect(PBKA, GPIO.BOTH, callback=toggle_pbka, bouncetime=100)	# PBKA toggle
+GPIO.add_event_detect(CAL, GPIO.BOTH, callback=toggle_calibration_mode, bouncetime=100)	# calibration mode toggle
 
 # Set up timers
 # Timer for sensors, calls sensor_ir_off when SENSOR_IR_TIMEOUT seconds have passed
@@ -456,6 +482,9 @@ if DEFAULT_TOGGLE_TIMED_DISPENSE == 1:
     os.system('echo "1" >| /sys/class/gpio/gpio'+str(TMR_SIG)+'/value')
 if DEFAULT_TOGGLE_PBKA == 1:
     os.system('echo "1" >| /sys/class/gpio/gpio'+str(PBKA_SIG)+'/value')
+
+# Initialize deposit flag
+os.system('echo "0" > /data/etc/dep_flag.txt')
 
 # Make sure motion detection is off and end any recording
 #os.system('curl http://localhost:7999/1/detection/pause')
