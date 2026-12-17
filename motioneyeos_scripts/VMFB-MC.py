@@ -173,9 +173,8 @@ def sensor_ir_off(pin="TO"):
         # Remove event detect for DEP and DIS
         GPIO.remove_event_detect(DEP)
         GPIO.remove_event_detect(DIS)
-	# Make sure the motor is off since the sensors are off
-	if GPIO.ouput(MTR) == 1:
-            motor_off(pin)
+	    # Make sure the motor is off since the sensors are off
+        motor_off(pin)
         # end any recording disable motion detection in motioneye and log the response
         # urllib2.urlopen("http://localhost:7999/1/detection/pause").read()
         # os.system('curl http://localhost:7999/1/detection/pause')
